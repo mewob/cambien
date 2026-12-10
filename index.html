@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Trạm Thu Thập Cảm Biến & Video</title>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #111; color: #eee; padding: 16px; max-width: 500px; margin: auto; }
+    video { width: 100%; border-radius: 8px; background: #000; max-height: 220px; object-fit: cover; }
+    .card { background: #1e1e1e; padding: 12px; border-radius: 8px; margin-top: 12px; }
+    button { width: 100%; padding: 14px; font-size: 16px; font-weight: bold; border: none; border-radius: 8px; margin-top: 10px; cursor: pointer; }
+    .btn-start { background: #10b981; color: #fff; }
+    .btn-trigger { background: #ef4444; color: #fff; }
+    .row { display: flex; justify-content: space-between; margin: 6px 0; font-size: 14px; }
+    .badge { padding: 2px 8px; border-radius: 4px; background: #333; }
+  </style>
+</head>
+<body>
+  <h3>Trạm Đo Gia Tốc & Bộ Đệm Video 1 Phút</h3>
+  <video id="preview" autoplay muted playsinline></video>
+
+  <button id="btnStart" class="btn-start">1. BẮT ĐẦU GIÁM SÁT</button>
+  <button id="btnManual" class="btn-trigger" disabled>2. KÍCH HOẠT LƯU THỦ CÔNG (TEST)</button>
+
+  <div class="card">
+    <div class="row"><span>Trạng thái mạng:</span><span id="netStatus" class="badge">Đang kiểm tra...</span></div>
+    <div class="row"><span>Gia tốc hiện tại (m/s²):</span><span id="accelVal" class="badge">0.0</span></div>
+    <div class="row"><span>Bộ đệm RAM (tối đa 6 clip):</span><span id="bufferCount" class="badge">0 / 6 clip</span></div>
+    <div class="row"><span>Hàng đợi Offline (IndexedDB):</span><span id="queueCount" class="badge">0 sự kiện</span></div>
+    <div class="row"><span>Nhật ký:</span><span id="logText" style="color:#fbbf24">Chờ bấm bắt đầu...</span></div>
+  </div>
+
+<script>
+// ================= CẤU HÌNH ĐÃ ĐIỀN SẴN =================
+const SUPABASE_URL = "https://vvquuwltrspucxzlhckj.supabase.co";
+const SUPABASE_ANON_KEY = "sb_publishable_hTyR4ia62rGjyRVDCP5IYw__iYSBm7E";
+const ACCEL_THRESHOLD = 18.0; // Ngưỡng kích hoạt (m/s²). Bình thường đứng yên ~ 9.8
+const CLIP_DURATION_MS = 10000; // Mỗi đoạn 10 giây
+const MAX_BUFFER_CLIPS = 6;     // Giữ 6 đoạn = 60 giây trong RAM
+// ========================================================
+
+const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+let videoBuffer = [];
+let accelHistory = [];
+let isRunning = false;
+let isSyncing = false;
+let lastTriggerTime = 0;
+let db = null;
+
+function initDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open("SensorOfflineDB", 1);
+    req.onupgradeneeded = (e) => {
+      e.target.result.createObjectStore("events", { keyPath: "id" });
+    };
+    req.onsuccess = (e) => { db = e.target.result; updateQueueUI(); resolve(); };
+    req.onerror = reject;
+  });
+}
+
+async function requestWakeLock() {
+  try {
+    if ("wakeLock" in navigator) await navigator.wakeLock.request("screen");
+  } catch (e) { console.warn("WakeLock:", e); }
+}
+
+function getSupportedMimeType() {
+  const types = ["video/mp4", "video/webm;codecs=vp8", "video/webm"];
+  return types.find(t => MediaRecorder.isTypeSupported(t)) || "";
+}
+
+async function startCircularBuffer(stream) {
+  const mimeType = getSupportedMimeType();
+  while (isRunning) {
+    const clip = await recordSingleClip(stream, CLIP_DURATION_MS, mimeType);
+    if (!clip) break;
+    videoBuffer.push({ timestamp: Date.now(), blob: clip, mimeType });
+    if (videoBuffer.length > MAX_BUFFER_CLIPS) {
+      videoBuffer.shift();
+    }
+    document.getElementById("bufferCount").innerText = `${videoBuffer.length} / ${MAX_BUFFER_CLIPS} clip`;
+  }
+}
+
+function recordSingleClip(stream, durationMs, mimeType) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    const options = { videoBitsPerSecond: 900000 };
+    if (mimeType) options.mimeType = mimeType;
+
+    const recorder = new MediaRecorder(stream, options);
+    recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
+    recorder.onstop = () => resolve(new Blob(chunks, { type: recorder.mimeType }));
+    recorder.start();
+    setTimeout(() => { if (recorder.state === "recording") recorder.stop(); }, durationMs);
+  });
+}
+
+function startAccelerometer() {
+  window.addEventListener("devicemotion", (event) => {
+    if (!isRunning) return;
+    const acc = event.accelerationIncludingGravity || event.acceleration;
+    if (!acc) return;
+
+    const x = acc.x || 0, y = acc.y || 0, z = acc.z || 0;
+    const total = Math.sqrt(x*x + y*y + z*z);
+    document.getElementById("accelVal").innerText = total.toFixed(2);
+
+    const now = Date.now();
+    accelHistory.push({ t: now, x: +x.toFixed(2), y: +y.toFixed(2), z: +z.toFixed(2), mag: +total.toFixed(2) });
+    accelHistory = accelHistory.filter(item => now - item.t <= 60000);
+
+    if (total >= ACCEL_THRESHOLD && (now - lastTriggerTime > 15000)) {
+      lastTriggerTime = now;
+      triggerEvent(total);
+    }
+  });
+}
+
+async function triggerEvent(peakAccel) {
+  setLog("PHÁT HIỆN TÍN HIỆU! Đang chốt lưu 1 phút video...");
+  const eventRecord = {
+    id: `evt_${Date.now()}`,
+    createdAt: new Date().toISOString(),
+    maxAccel: peakAccel,
+    accelSamples: [...accelHistory],
+    clips: videoBuffer.map(c => ({ blob: c.blob, mimeType: c.mimeType, timestamp: c.timestamp }))
+  };
+
+  const tx = db.transaction("events", "readwrite");
+  tx.objectStore("events").put(eventRecord);
+  tx.oncomplete = () => {
+    updateQueueUI();
+    syncToSupabase();
+  };
+}
+
+async function syncToSupabase() {
+  if (isSyncing || !navigator.onLine || !db) return;
+  isSyncing = true;
+
+  const tx = db.transaction("events", "readonly");
+  const allEvents = await new Promise(res => {
+    const req = tx.objectStore("events").getAll();
+    req.onsuccess = () => res(req.result);
+  });
+
+  for (const evt of allEvents) {
+    try {
+      setLog(`Đang tải lên ${evt.id}...`);
+      const uploadedPaths = [];
+
+      for (let i = 0; i < evt.clips.length; i++) {
+        const clip = evt.clips[i];
+        const ext = clip.mimeType.includes("mp4") ? "mp4" : "webm";
+        const filePath = `${evt.id}/part_${i + 1}.${ext}`;
+
+        const { error: upErr } = await sb.storage
+          .from("sensor-videos")
+          .upload(filePath, clip.blob, { contentType: clip.mimeType, upsert: true });
+        if (upErr) throw upErr;
+        uploadedPaths.push(filePath);
+      }
+
+      const { error: dbErr } = await sb.from("sensor_events").insert({
+        max_accel: evt.maxAccel,
+        accel_samples: evt.accelSamples,
+        video_files: uploadedPaths
+      });
+      if (dbErr) throw dbErr;
+
+      await new Promise(res => {
+        const delTx = db.transaction("events", "readwrite");
+        delTx.objectStore("events").delete(evt.id);
+        delTx.oncomplete = res;
+      });
+
+      setLog(`Đã gửi & xóa khỏi máy: ${evt.id}`);
+      updateQueueUI();
+    } catch (err) {
+      setLog("Lỗi mạng, giữ lại trên máy chờ thử lại...");
+      console.error(err);
+      break;
+    }
+  }
+  isSyncing = false;
+}
+
+function updateQueueUI() {
+  if (!db) return;
+  const req = db.transaction("events", "readonly").objectStore("events").count();
+  req.onsuccess = () => { document.getElementById("queueCount").innerText = `${req.result} sự kiện`; };
+}
+
+function setLog(msg) { document.getElementById("logText").innerText = msg; }
+
+document.getElementById("btnStart").onclick = async () => {
+  await initDB();
+  await requestWakeLock();
+
+  if (typeof DeviceMotionEvent !== "undefined" && typeof DeviceMotionEvent.requestPermission === "function") {
+    const res = await DeviceMotionEvent.requestPermission();
+    if (res !== "granted") return alert("Cần cấp quyền cảm biến chuyển động!");
+  }
+
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: "environment", width: { ideal: 640 }, height: { ideal: 480 } },
+    audio: false
+  });
+  document.getElementById("preview").srcObject = stream;
+
+  isRunning = true;
+  document.getElementById("btnStart").disabled = true;
+  document.getElementById("btnManual").disabled = false;
+  setLog("Đang chạy bộ đệm vòng 1 phút...");
+
+  startAccelerometer();
+  startCircularBuffer(stream);
+  setInterval(syncToSupabase, 10000);
+};
+
+document.getElementById("btnManual").onclick = () => triggerEvent(99.9);
+window.addEventListener("online", () => { document.getElementById("netStatus").innerText = "Online"; syncToSupabase(); });
+window.addEventListener("offline", () => { document.getElementById("netStatus").innerText = "Offline (Lưu tạm)"; });
+document.getElementById("netStatus").innerText = navigator.onLine ? "Online" : "Offline";
+</script>
+</body>
+</html>
